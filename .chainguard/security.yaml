@@ -1,0 +1,53 @@
+# Drop-in security checks for any repository. No language-specific setup needed.
+# All checks are advisory: they report findings as annotations but never block a merge.
+# Remove `advisory: true` from a check once your repo is clean and you want it to gate PRs.
+version: 1
+environment:
+  packages: [bash, jq, semgrep, gitleaks, osv-scanner]
+
+checks:
+  cwe-scan:
+    description: >-
+      Static analysis (Semgrep, CWE Top 25 ruleset) for code weaknesses such as injection,
+      path traversal and unsafe deserialization. Each finding is annotated with its CWE ID.
+    shell: bash
+    script: |
+      set -o pipefail
+      semgrep scan --config p/cwe-top-25 --metrics=off --json --output /var/tmp/semgrep.json . || true
+      jq -r '.results[] |
+        "::warning file=\(.path),line=\(.start.line),title=\((.extra.metadata.cwe // ["CWE-?"]) | if type=="array" then .[0] else . end)::\(.extra.message | gsub("\n"; " "))"' /var/tmp/semgrep.json
+      n=$(jq '.results | length' /var/tmp/semgrep.json)
+      echo "::sandbox-summary::"
+      echo "### CWE scan: $n finding(s)"
+      jq -r '.results | group_by((.extra.metadata.cwe // ["unknown"]) | if type=="array" then .[0] else . end)[]
+        | "- \(length) × \((.[0].extra.metadata.cwe // ["unknown"]) | if type=="array" then .[0] else . end)"' /var/tmp/semgrep.json
+      echo "::end-sandbox-summary::"
+      [ "$n" -eq 0 ]
+    advisory: true
+    timeout: 15m
+    network:
+      egress: [semgrep.dev]
+
+  secrets:
+    description: Look for hardcoded credentials such as API keys, tokens and private keys (CWE-798) with gitleaks.
+    shell: bash
+    script: |
+      gitleaks dir . --redact --no-banner --report-format json --report-path /var/tmp/gitleaks.json || rc=$?
+      jq -r '.[] | "::error file=\(.File),line=\(.StartLine),title=CWE-798 \(.RuleID)::Possible hardcoded secret (\(.Description))"' /var/tmp/gitleaks.json
+      exit "${rc:-0}"
+    advisory: true
+    timeout: 10m
+
+  dependency-cves:
+    description: >-
+      Check lockfiles and manifests (npm, pip, Go, Cargo, Maven, Composer and more) for
+      dependencies with known vulnerabilities, using OSV-Scanner.
+    script: |
+      if osv-scanner scan source -r .; then exit 0; else rc=$?; fi
+      # 128 = no lockfiles found: nothing to scan is not a failure.
+      [ "$rc" -eq 128 ] && { echo "No supported lockfiles or manifests found."; exit 0; }
+      exit "$rc"
+    advisory: true
+    timeout: 10m
+    network:
+      egress: [api.osv.dev]
